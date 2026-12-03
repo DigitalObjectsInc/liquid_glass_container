@@ -1291,15 +1291,7 @@ class RenderGlassScope extends RenderProxyBox {
     _fallbackActive = active;
     if (active) {
       // capture machinery is dead weight while the fallback runs
-      _clearEntries();
-      _dropTextures();
-      _captureLayer?.dispose();
-      _captureLayer = null;
-      _capturePictures = const [];
-      _hashValid = false;
-      _boundaries.clear();
-      _boundarySigs.clear();
-      _followers.clear();
+      _releaseCapture();
     }
     // containers switch between direct draws and pushed layers
     for (final c in _containers) {
@@ -1311,6 +1303,36 @@ class RenderGlassScope extends RenderProxyBox {
 
   /// Attached descendants, for compositing/paint invalidation on flag flips.
   final Set<RenderLiquidGlassContainer> _containers = {};
+
+  void _addContainer(RenderLiquidGlassContainer container) {
+    final wasEmpty = _containers.isEmpty;
+    _containers.add(container);
+    if (wasEmpty && !_fallbackActive) {
+      markNeedsPaint();
+    }
+  }
+
+  void _removeContainer(RenderLiquidGlassContainer container) {
+    if (_containers.remove(container) && _containers.isEmpty) {
+      _releaseCapture();
+    }
+  }
+
+  void _releaseCapture() {
+    _clearEntries();
+    _dropTextures();
+    _captureLayer?.dispose();
+    _captureLayer = null;
+    _capturePictures = const [];
+    _hashValid = false;
+    _prevGlassStates = const [];
+    _stableStreak = 0;
+    _churning = false;
+    _boundaries.clear();
+    _boundarySigs.clear();
+    _followers.clear();
+    _sawUncomposited = false;
+  }
 
   /// True while the backdrop capture paint is running; containers skip
   /// painting so the capture holds only what's behind the glass (mirrors the
@@ -1413,7 +1435,7 @@ class RenderGlassScope extends RenderProxyBox {
 
   void _checkBoundaries(Duration _) {
     _watcherArmed = false;
-    if (!attached || _fallbackActive) {
+    if (!attached || _fallbackActive || _containers.isEmpty) {
       _boundarySigs.clear();
       return;
     }
@@ -1886,6 +1908,12 @@ class RenderGlassScope extends RenderProxyBox {
       return;
     }
 
+    if (_containers.isEmpty) {
+      _releaseCapture();
+      super.paint(context, offset);
+      return;
+    }
+
     _capturing = true;
     _clearEntries();
     _boundaries.clear();
@@ -1921,7 +1949,9 @@ class RenderGlassScope extends RenderProxyBox {
     _armBoundaryWatcher();
     if (_sawUncomposited) {
       SchedulerBinding.instance.addPostFrameCallback((_) {
-        if (attached && !_fallbackActive) markNeedsPaint();
+        if (attached && !_fallbackActive && _containers.isNotEmpty) {
+          markNeedsPaint();
+        }
       });
     }
 
@@ -1973,7 +2003,7 @@ class RenderGlassScope extends RenderProxyBox {
 
   void _markStalePanes(Duration _) {
     _stalePaneCheckScheduled = false;
-    if (!attached || _fallbackActive) return;
+    if (!attached || _fallbackActive || _containers.isEmpty) return;
     for (final c in _containers) {
       if (!c.attached) continue;
       if (c._lastPaintedGen != _generation) {
@@ -2055,14 +2085,7 @@ class RenderGlassScope extends RenderProxyBox {
 
   @override
   void dispose() {
-    _clearEntries();
-    _dropTextures();
-    _captureLayer?.dispose();
-    _captureLayer = null;
-    _capturePictures = const [];
-    _boundaries.clear();
-    _boundarySigs.clear();
-    _followers.clear();
+    _releaseCapture();
     super.dispose();
   }
 
@@ -2428,12 +2451,12 @@ class RenderLiquidGlassContainer extends RenderBox
       node = node.parent;
     }
     _scope = node as RenderGlassScope?;
-    _scope?._containers.add(this);
+    _scope?._addContainer(this);
   }
 
   @override
   void detach() {
-    _scope?._containers.remove(this);
+    _scope?._removeContainer(this);
     _scope = null;
     super.detach();
   }
