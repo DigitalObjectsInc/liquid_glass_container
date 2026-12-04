@@ -2091,4 +2091,317 @@ void main() {
     expectBlurEdgeRims(await _snapshot(tester));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('empty scope skips backdrop capture across initial paint and '
+      'child repaints', (tester) async {
+    await _setUp(tester);
+    var phase = 0.0;
+    var boundaryColor = const Color(0xFFFFFFFF);
+    late StateSetter setPhase;
+    late StateSetter setBoundaryColor;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: GlassBackdropScope(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                StatefulBuilder(
+                  builder: (context, setState) {
+                    setPhase = setState;
+                    return CustomPaint(painter: _CheckerboardPainter(phase));
+                  },
+                ),
+                Positioned(
+                  left: 20,
+                  top: 20,
+                  width: 100,
+                  height: 100,
+                  child: RepaintBoundary(
+                    child: StatefulBuilder(
+                      builder: (context, setState) {
+                        setBoundaryColor = setState;
+                        return ColoredBox(color: boundaryColor);
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final scope = _scope(tester);
+    expect(scope.hasBackdrop, isFalse);
+    expect(scope.generation, 0);
+    expect(scope.isChurning, isFalse);
+    expect(scope.debugBlurTextureCount, 0);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+
+    setPhase(() => phase = 20);
+    await tester.pump();
+    expect(scope.hasBackdrop, isFalse);
+    expect(scope.generation, 0);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+
+    setBoundaryColor(() => boundaryColor = const Color(0xFF000000));
+    await tester.pump();
+    expect(scope.hasBackdrop, isFalse);
+    expect(scope.generation, 0);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('mounting a glass container dynamically triggers capture and '
+      'paints glass', (tester) async {
+    await _setUp(tester);
+    var showGlass = false;
+    late StateSetter setShowGlass;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RepaintBoundary(
+          child: Scaffold(
+            body: GlassBackdropScope(
+              child: StatefulBuilder(
+                builder: (context, setState) {
+                  setShowGlass = setState;
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      const ColoredBox(color: Color(0xFFFF0000)),
+                      if (showGlass)
+                        const Positioned(
+                          left: 100,
+                          top: 100,
+                          child: LiquidGlassContainer(
+                            width: 200,
+                            height: 200,
+                            settings: LiquidGlassSettings(
+                              thickness: 0,
+                              blurRadius: 0,
+                              tint: Color(0x800000FF),
+                              shadowIntensity: 0,
+                            ),
+                          ),
+                        ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final scope = _scope(tester);
+    expect(scope.hasBackdrop, isFalse);
+    expect(scope.generation, 0);
+
+    setShowGlass(() => showGlass = true);
+    await tester.pump();
+    expect(scope.hasBackdrop, isTrue);
+    expect(scope.generation, greaterThan(0));
+    final snapshot = await _snapshot(tester);
+    expect(snapshot.red(200, 200), greaterThan(100));
+    expect(snapshot.blue(200, 200), greaterThan(100));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('mounting a glass container inside a RepaintBoundary triggers '
+      'scope capture', (tester) async {
+    await _setUp(tester);
+    var showGlass = false;
+    late StateSetter setShowGlass;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RepaintBoundary(
+          child: Scaffold(
+            body: GlassBackdropScope(
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  const ColoredBox(color: Color(0xFFFF0000)),
+                  Positioned(
+                    left: 100,
+                    top: 100,
+                    width: 200,
+                    height: 200,
+                    child: RepaintBoundary(
+                      child: StatefulBuilder(
+                        builder: (context, setState) {
+                          setShowGlass = setState;
+                          return showGlass
+                              ? const LiquidGlassContainer(
+                                  width: 200,
+                                  height: 200,
+                                  settings: LiquidGlassSettings(
+                                    thickness: 0,
+                                    blurRadius: 0,
+                                    tint: Color(0x800000FF),
+                                    shadowIntensity: 0,
+                                  ),
+                                )
+                              : const SizedBox.shrink();
+                        },
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final scope = _scope(tester);
+    expect(scope.hasBackdrop, isFalse);
+    expect(scope.generation, 0);
+
+    setShowGlass(() => showGlass = true);
+    await tester.pump();
+    expect(scope.hasBackdrop, isTrue);
+    final gen = scope.generation;
+    expect(gen, greaterThan(0));
+    // Deeper boundary painted before the scope on frame 1; the stale-pane
+    // pass repaints the pane on frame 2, and frame 3 settles the watcher.
+    await tester.pump();
+    final snapshot = await _snapshot(tester);
+    expect(snapshot.red(200, 200), greaterThan(100));
+    expect(snapshot.blue(200, 200), greaterThan(100));
+    await tester.pump();
+    expect(scope.generation, gen);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('unmounting the last glass container drops capture and '
+      'subsequent repaints stay uncaptured', (tester) async {
+    await _setUp(tester);
+    var phase = 0.0;
+    var boundaryColor = const Color(0xFFFFFFFF);
+    var showFirst = true;
+    var showSecond = true;
+    var firstLeft = 100.0;
+    late StateSetter setPhase;
+    late StateSetter setBoundaryColor;
+    late StateSetter setFirst;
+    late StateSetter setSecond;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: GlassBackdropScope(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                StatefulBuilder(
+                  builder: (context, setState) {
+                    setPhase = setState;
+                    return CustomPaint(painter: _CheckerboardPainter(phase));
+                  },
+                ),
+                Positioned(
+                  left: 20,
+                  top: 20,
+                  width: 80,
+                  height: 80,
+                  child: RepaintBoundary(
+                    child: StatefulBuilder(
+                      builder: (context, setState) {
+                        setBoundaryColor = setState;
+                        return ColoredBox(color: boundaryColor);
+                      },
+                    ),
+                  ),
+                ),
+                StatefulBuilder(
+                  builder: (context, setState) {
+                    setFirst = setState;
+                    return showFirst
+                        ? Positioned(
+                            left: firstLeft,
+                            top: 40,
+                            child: const LiquidGlassContainer(
+                              width: 120,
+                              height: 120,
+                              settings: LiquidGlassSettings(blurRadius: 12),
+                            ),
+                          )
+                        : const SizedBox.shrink();
+                  },
+                ),
+                Positioned(
+                  left: 260,
+                  top: 260,
+                  width: 120,
+                  height: 120,
+                  child: RepaintBoundary(
+                    child: StatefulBuilder(
+                      builder: (context, setState) {
+                        setSecond = setState;
+                        return showSecond
+                            ? const LiquidGlassContainer(
+                                width: 120,
+                                height: 120,
+                                settings: LiquidGlassSettings(blurRadius: 12),
+                              )
+                            : const SizedBox.shrink();
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    // Settle onto shared full-scope textures so blur textures are populated.
+    for (var frame = 0; frame < 35; frame++) {
+      setFirst(() => firstLeft = frame.isEven ? 101 : 100);
+      await tester.pump();
+    }
+    final scope = _scope(tester);
+    expect(scope.hasBackdrop, isTrue);
+    expect(scope.isChurning, isFalse);
+    expect(scope.debugBlurTextureCount, greaterThan(0));
+
+    // 2 -> 1 keeps capture alive.
+    setFirst(() => showFirst = false);
+    await tester.pump();
+    expect(scope.hasBackdrop, isTrue);
+
+    // 1 -> 0 inside an isolated RepaintBoundary releases capture immediately.
+    setSecond(() => showSecond = false);
+    await tester.pump();
+    expect(scope.hasBackdrop, isFalse);
+    expect(scope.isChurning, isFalse);
+    expect(scope.debugBlurTextureCount, 0);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    final genAfterUnmount = scope.generation;
+
+    // Subsequent direct and boundary repaints remain uncaptured.
+    setPhase(() => phase = 20);
+    await tester.pump();
+    expect(scope.hasBackdrop, isFalse);
+    expect(scope.generation, genAfterUnmount);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+
+    setBoundaryColor(() => boundaryColor = const Color(0xFF00FF00));
+    await tester.pump();
+    expect(scope.hasBackdrop, isFalse);
+    expect(scope.generation, genAfterUnmount);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+
+    // 0 -> 1 again recaptures cleanly with a fresh generation.
+    setFirst(() => showFirst = true);
+    await tester.pump();
+    expect(scope.hasBackdrop, isTrue);
+    expect(scope.generation, greaterThan(genAfterUnmount));
+    expect(tester.takeException(), isNull);
+  });
 }
